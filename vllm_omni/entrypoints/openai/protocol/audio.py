@@ -501,6 +501,7 @@ class StreamingSpeechSessionConfig(BaseModel):
     response_format: Literal["wav", "pcm", "flac", "mp3", "aac", "opus"] = "wav"
     speed: float | None = Field(default=1.0, ge=0.25, le=4.0)
     max_new_tokens: int | None = Field(default=None, ge=1)
+    seed: int | None = Field(default=None, ge=0, le=2**63 - 1)
     initial_codec_chunk_frames: int | None = Field(
         default=None,
         ge=0,
@@ -522,6 +523,10 @@ class StreamingSpeechSessionConfig(BaseModel):
         max_length=_MAX_EMBEDDING_DIM,
         description="Pre-computed speaker embedding vector. Mutually exclusive with ref_audio.",
     )
+    extra_params: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional model-specific parameters passed through to the speech request.",
+    )
     stream_audio: bool = Field(
         default=False,
         description=(
@@ -538,6 +543,27 @@ class StreamingSpeechSessionConfig(BaseModel):
             "frames (existing behavior)."
         ),
     )
+    token_streaming: bool = Field(
+        default=False,
+        description=(
+            "If true, run a token-streaming compatible WebSocket session. "
+            "The connection remains open after session.done and may be reused "
+            "by sending another session.config."
+        ),
+    )
+    flush_on_sentence: bool = Field(
+        default=False,
+        description=(
+            "When true, the WebSocket handler starts TTS for completed sentence "
+            "segments before input.done. This enables input/output overlap at the "
+            "serving layer while preserving ordered audio output."
+        ),
+    )
+    min_flush_chars: int = Field(
+        default=1,
+        ge=1,
+        description="Minimum buffered characters required before automatic sentence flush.",
+    )
 
     @model_validator(mode="after")
     def validate_streaming_constraints(self) -> "StreamingSpeechSessionConfig":
@@ -551,4 +577,6 @@ class StreamingSpeechSessionConfig(BaseModel):
                 self.speed = 1.0
             elif self.speed != 1.0:
                 raise ValueError("Speed adjustment is not supported when stream_audio=true. Set speed=1.0 or omit it.")
+        if self.token_streaming and not self.stream_audio:
+            raise ValueError("token_streaming=true requires stream_audio=true.")
         return self

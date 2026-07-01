@@ -315,6 +315,219 @@ class TestStreamingSpeechWebSocket:
                 }
                 assert ws.receive_json() == {"type": "session.done", "total_sentences": 1}
 
+    def test_flush_on_sentence_emits_audio_before_input_done(self, mocker: MockerFixture):
+        app, speech_service = _build_test_app(mocker=mocker)
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "voice": "Vivian", "flush_on_sentence": True})
+                ws.send_json({"type": "input.text", "text": "First sentence. "})
+
+                start = ws.receive_json()
+                assert start["type"] == "audio.start"
+                assert start["sentence_index"] == 0
+                assert start["sentence_text"] == "First sentence."
+                assert ws.receive_bytes()
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 0,
+                    "total_bytes": 36,
+                    "error": False,
+                }
+
+                ws.send_json({"type": "input.text", "text": "Second sentence without punctuation"})
+                ws.send_json({"type": "input.done"})
+
+                start = ws.receive_json()
+                assert start["type"] == "audio.start"
+                assert start["sentence_index"] == 1
+                assert start["sentence_text"] == "Second sentence without punctuation"
+                assert ws.receive_bytes()
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 1,
+                    "total_bytes": 36,
+                    "error": False,
+                }
+                assert ws.receive_json() == {"type": "session.done", "total_sentences": 2}
+
+        assert speech_service._generate_audio_bytes.await_count == 2
+
+    def test_flush_on_sentence_splits_multiple_complete_sentences_in_one_chunk(self, mocker: MockerFixture):
+        app, speech_service = _build_test_app(mocker=mocker)
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "voice": "Vivian", "flush_on_sentence": True})
+                ws.send_json({"type": "input.text", "text": "First sentence. Second sentence. Third"})
+
+                start = ws.receive_json()
+                assert start["type"] == "audio.start"
+                assert start["sentence_index"] == 0
+                assert start["sentence_text"] == "First sentence."
+                assert ws.receive_bytes()
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 0,
+                    "total_bytes": 36,
+                    "error": False,
+                }
+
+                start = ws.receive_json()
+                assert start["type"] == "audio.start"
+                assert start["sentence_index"] == 1
+                assert start["sentence_text"] == "Second sentence."
+                assert ws.receive_bytes()
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 1,
+                    "total_bytes": 36,
+                    "error": False,
+                }
+
+                ws.send_json({"type": "input.done"})
+
+                start = ws.receive_json()
+                assert start["type"] == "audio.start"
+                assert start["sentence_index"] == 2
+                assert start["sentence_text"] == "Third"
+                assert ws.receive_bytes()
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 2,
+                    "total_bytes": 36,
+                    "error": False,
+                }
+                assert ws.receive_json() == {"type": "session.done", "total_sentences": 3}
+
+        assert speech_service._generate_audio_bytes.await_count == 3
+
+    def test_input_flush_emits_audio_before_input_done(self, mocker: MockerFixture):
+        app, speech_service = _build_test_app(mocker=mocker)
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "voice": "Vivian"})
+                ws.send_json({"type": "input.text", "text": "Flush this partial segment"})
+                ws.send_json({"type": "input.flush"})
+
+                start = ws.receive_json()
+                assert start["type"] == "audio.start"
+                assert start["sentence_index"] == 0
+                assert start["sentence_text"] == "Flush this partial segment"
+                assert ws.receive_bytes()
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 0,
+                    "total_bytes": 36,
+                    "error": False,
+                }
+
+                ws.send_json({"type": "input.done"})
+                assert ws.receive_json() == {"type": "session.done", "total_sentences": 1}
+
+        assert speech_service._generate_audio_bytes.await_count == 1
+
+    def test_token_streaming_reuses_websocket_for_multiple_sessions(self, mocker: MockerFixture):
+        captured_requests = []
+
+        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
+        speech_service.engine_client = mocker.MagicMock()
+        speech_service.engine_client.abort = mocker.AsyncMock()
+        speech_service.forced_aligner_config = None
+
+        async def mock_prepare_speech_generation(request):
+            captured_requests.append(request)
+            return f"req-{len(captured_requests)}", object(), {}
+
+        speech_service._prepare_speech_generation = mock_prepare_speech_generation
+
+        async def mock_generate_pcm_chunks(_generator, _request_id, *, include_sample_rate=False):
+            del include_sample_rate
+            yield b"\x01\x02"
+
+        speech_service._generate_pcm_chunks = mock_generate_pcm_chunks
+        app, _ = _build_test_app(speech_service)
+
+        session_config = {
+            "type": "session.config",
+            "voice": "Vivian",
+            "stream_audio": True,
+            "response_format": "pcm",
+            "token_streaming": True,
+            "max_new_tokens": 120,
+            "seed": 42,
+            "initial_codec_chunk_frames": 30,
+            "extra_params": {"token_stream_segment_max_tokens": 28},
+        }
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json(session_config)
+                ws.send_json({"type": "input.text", "text": "First "})
+                ws.send_json({"type": "input.text", "text": "request"})
+                ws.send_json({"type": "input.done"})
+
+                assert ws.receive_json()["type"] == "audio.start"
+                assert ws.receive_bytes() == b"\x01\x02"
+                assert ws.receive_json() == {
+                    "type": "audio.done",
+                    "sentence_index": 0,
+                    "total_bytes": 2,
+                    "error": False,
+                }
+                assert ws.receive_json() == {
+                    "type": "session.done",
+                    "total_sentences": 1,
+                    "total_text_chunks": 2,
+                    "token_streaming": True,
+                }
+
+                ws.send_json(session_config)
+                ws.send_json({"type": "input.text", "text": "Second request"})
+                ws.send_json({"type": "input.done"})
+
+                assert ws.receive_json()["type"] == "audio.start"
+                assert ws.receive_bytes() == b"\x01\x02"
+                assert ws.receive_json()["type"] == "audio.done"
+                assert ws.receive_json() == {
+                    "type": "session.done",
+                    "total_sentences": 1,
+                    "total_text_chunks": 1,
+                    "token_streaming": True,
+                }
+
+        assert [request.input for request in captured_requests] == ["First request", "Second request"]
+        assert all(request.stream is True for request in captured_requests)
+        assert all(request.response_format == "pcm" for request in captured_requests)
+        assert all(request.max_new_tokens == 120 for request in captured_requests)
+        assert all(request.seed == 42 for request in captured_requests)
+        assert all(request.initial_codec_chunk_frames == 30 for request in captured_requests)
+        assert all(request.extra_params == {"token_stream_segment_max_tokens": 28} for request in captured_requests)
+
+    def test_token_streaming_idle_timeout_terminates_session(self, mocker: MockerFixture):
+        app, speech_service = _build_test_app(mocker=mocker, idle_timeout=0.01)
+
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json(
+                    {
+                        "type": "session.config",
+                        "voice": "Vivian",
+                        "stream_audio": True,
+                        "response_format": "pcm",
+                        "token_streaming": True,
+                    }
+                )
+                error = ws.receive_json()
+                assert error["type"] == "error"
+                assert "Idle timeout" in error["message"]
+                with pytest.raises(WebSocketDisconnect):
+                    ws.receive_json()
+
+        assert speech_service._generate_audio_bytes.await_count == 0
+
     def test_invalid_streaming_config(self, mocker: MockerFixture):
         app, _ = _build_test_app(mocker=mocker)
 
